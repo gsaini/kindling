@@ -63,7 +63,8 @@ class MediaRow(Base):
     size: Mapped[int] = mapped_column(Integer)
     seconds: Mapped[float | None] = mapped_column(Float, nullable=True)
     # Deferred: reading a conversation lists its media without loading the bytes.
-    data: Mapped[bytes] = deferred(mapped_column(LargeBinary))
+    # deferred() hides the Mapped[bytes] hint from SQLAlchemy, so NOT NULL must be spelled out.
+    data: Mapped[bytes] = deferred(mapped_column(LargeBinary, nullable=False))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
     message: Mapped[MessageRow] = relationship(back_populates="media")

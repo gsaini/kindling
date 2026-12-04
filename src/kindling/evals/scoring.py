@@ -83,12 +83,24 @@ def _exact(check: Check, out: Output) -> tuple[bool, str]:
     return (ok, "" if ok else f"got {_short(got)!r}")
 
 
-def _regex(check: Check, out: Output) -> tuple[bool, str]:
+def _pattern(check: Check) -> re.Pattern[str]:
+    """The pattern compiled at load (with names expanded), or compiled here for a hand-built Check."""
+    if check.pattern is not None:
+        return check.pattern
     flags = 0
     for letter in check.options.get("flags", ""):
         flags |= {"i": re.IGNORECASE, "m": re.MULTILINE, "s": re.DOTALL, "x": re.VERBOSE}[letter]
-    ok = re.search(str(check.value), out.text, flags) is not None
+    return re.compile(str(check.value), flags)
+
+
+def _regex(check: Check, out: Output) -> tuple[bool, str]:
+    ok = _pattern(check).search(out.text) is not None
     return (ok, "" if ok else f"no match in {_short(out.text)!r}")
+
+
+def _not_regex(check: Check, out: Output) -> tuple[bool, str]:
+    found = _pattern(check).search(out.text)
+    return (found is None, "" if found is None else f"matched {_short(found.group(0))!r}")
 
 
 def _number(check: Check, out: Output) -> tuple[bool, str]:
@@ -219,6 +231,7 @@ _SCORERS = {
     "not_contains": _not_contains,
     "exact": _exact,
     "regex": _regex,
+    "not_regex": _not_regex,
     "number": _number,
     "json": _json,
     "tool_called": _tool_called,

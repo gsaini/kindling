@@ -169,3 +169,108 @@ def test_rotated_key_keeps_the_owners_conversations(make_client):
 def test_auth_disabled_skips_keys_and_limits(make_client):
     client = make_client(settings_overrides={"auth_disabled": True, "rate_limit_per_minute": 1})
     assert [client.get("/api/info").status_code for _ in range(3)] == [200, 200, 200]
+
+
+# -- guardrail policies on the principal ---------------------------------------------------------
+
+
+def authenticate(service, settings, key: str):
+    """Run the authenticator directly, as a route would, to see the Principal it builds."""
+    from fastapi import Request
+
+    from kindling.auth import KeyAuthenticator
+
+    scope = {
+        "type": "http",
+        "method": "GET",
+        "path": "/api/info",
+        "query_string": b"",
+        "headers": [(b"authorization", f"Bearer {key}".encode())],
+    }
+    return anyio.run(KeyAuthenticator(settings, service).authenticate, Request(scope))
+
+
+def test_a_keys_policy_reaches_the_principal_and_patch_applies_at_once(make_client, settings):
+    from kindling.guardrails import Policy, load, load_rule
+
+    store = MemoryStore()
+    client = make_client(store=store)
+    service = service_for(store)
+    key, meta = issue(client, owner="clinic", name="whatsapp-dev")
+    assert authenticate(service, settings, key).policy is None  # no policy: None, not an empty Policy
+
+    url = f"/api/admin/keys/{meta['id']}"
+    client.patch(url, headers=ADMIN, json={"guard_rule": "clinic", "guard_filter": "clinic", "max_reply_tokens": 400})
+    # The key was cached by the call above; the PATCH forgot it, so this request sees the policy.
+    policy = authenticate(service, settings, key).policy
+    assert policy == Policy(rule_text=load_rule("clinic"), filter=load("clinic"), max_reply_tokens=400)
+    assert policy.rule_text.startswith("You are the front desk") and policy.filter.name == "clinic"
+
+    client.patch(url, headers=ADMIN, json={"guard_rule": None, "guard_rule_text": "Custom rule."})
+    assert authenticate(service, settings, key).policy.rule_text == "Custom rule."
+    client.patch(url, headers=ADMIN, json={"guard_rule_text": None, "guard_filter": None, "max_reply_tokens": None})
+    assert authenticate(service, settings, key).policy is None
+
+
+def test_a_change_from_another_process_lands_when_the_cache_expires(make_client, settings, monkeypatch):
+    """The CLI writes the database directly; a running server sees it within LOOKUP_CACHE_SECONDS."""
+    from kindling import keys as keys_module
+
+    store = MemoryStore()
+    client = make_client(store=store)
+    service = service_for(store)
+    key, meta = issue(client)
+    assert authenticate(service, settings, key).policy is None  # cached now
+
+    async def set_behind_the_servers_back():
+        stored = await service.keys.get(uuid.UUID(meta["id"]))
+        await service.keys.save(keys_module.with_policy(stored, filter="clinic"))
+
+    anyio.run(set_behind_the_servers_back)
+    assert keys_module.LOOKUP_CACHE_SECONDS <= 10
+    assert authenticate(service, settings, key).policy is None  # still the cached key
+    monkeypatch.setattr(keys_module, "LOOKUP_CACHE_SECONDS", 0.0)  # time passes
+    assert authenticate(service, settings, key).policy.filter.name == "clinic"
+
+
+def test_bootstrap_and_local_principals_have_no_policy(make_client, settings):
+    from kindling.api.deps import LOCAL
+
+    store = MemoryStore()
+    make_client(store=store)
+    assert authenticate(service_for(store), settings, "test-admin-key").policy is None
+    assert LOCAL.policy is None
+    unauthenticated = settings.model_copy(update={"auth_disabled": True})
+    assert authenticate(service_for(store), unauthenticated, "").policy is None
+
+
+def test_a_policy_that_cant_be_loaded_refuses_every_request(make_client, caplog):
+    """A rule set removed in a later release: fail closed, never serve the key without its guardrail."""
+    model = FakeModel(Turn(content="Take paracetamol 500 mg twice a day"))
+    store = MemoryStore()
+    client = make_client(model, store=store)
+    key, meta = issue(client, owner="clinic", name="whatsapp-dev")
+    keys = service_for(store).keys
+
+    async def store_a_removed_rule_set():
+        stored = await keys.get(uuid.UUID(meta["id"]))
+        await keys.save(dataclasses.replace(stored, guard_filter="clinic-v0"))
+
+    anyio.run(store_a_removed_rule_set)
+    service_for(store)._cache.clear()
+
+    with caplog.at_level("ERROR", logger="kindling.auth"):
+        chat = client.post("/api/chat", headers=bearer(key), json=HELLO)
+        openai = client.post("/v1/chat/completions", headers=bearer(key), json={**HELLO, "model": "fake"})
+        anthropic = client.post(
+            "/v1/messages", headers={"x-api-key": key}, json={**HELLO, "model": "fake", "max_tokens": 50}
+        )
+        info = client.get("/api/info", headers=bearer(key))
+    for response in (chat, openai, anthropic, info):
+        assert response.status_code == 500 and "guardrail policy" in response.text
+    assert openai.json()["error"]["message"].startswith("this key's guardrail policy")  # the /v1 error shape
+    assert model.calls == []  # the model never ran
+    assert meta["id"] in caplog.text and "clinic-v0" in caplog.text
+    # Clearing the policy (the documented rollback) makes the key work again at once.
+    client.patch(f"/api/admin/keys/{meta['id']}", headers=ADMIN, json={"guard_filter": None})
+    assert client.get("/api/info", headers=bearer(key)).status_code == 200

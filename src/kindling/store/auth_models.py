@@ -1,11 +1,12 @@
-"""SQLAlchemy tables for API keys and usage. Migration 0002 creates them; change both together."""
+"""SQLAlchemy tables for API keys and usage. Migration 0002 creates them and 0004 adds the guardrail
+columns; change the models and the migrations together."""
 
 from __future__ import annotations
 
 import uuid
 from datetime import datetime
 
-from sqlalchemy import BigInteger, DateTime, Float, Index, Integer, String, Text, func
+from sqlalchemy import BigInteger, CheckConstraint, DateTime, Float, Index, Integer, String, Text, func
 from sqlalchemy.dialects.postgresql import ARRAY, UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -14,7 +15,11 @@ from .models import Base
 
 class ApiKeyRow(Base):
     __tablename__ = "api_keys"
-    __table_args__ = (Index("ix_api_keys_hash", "hash", unique=True),)
+    __table_args__ = (
+        Index("ix_api_keys_hash", "hash", unique=True),
+        # A key's safety rule is either a shipped rule (by name) or its own text, never both.
+        CheckConstraint("guard_rule_name IS NULL OR guard_rule_text IS NULL", name="ck_api_keys_one_guard_rule"),
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     owner: Mapped[str] = mapped_column(String(100), index=True)
@@ -30,6 +35,11 @@ class ApiKeyRow(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     last_used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     note: Mapped[str] = mapped_column(Text, default="")
+    # The guardrail policy (migration 0004). All NULL: no policy, the key behaves as before.
+    guard_rule_name: Mapped[str | None] = mapped_column(String(100), nullable=True)  # a shipped rule, e.g. clinic
+    guard_rule_text: Mapped[str | None] = mapped_column(Text, nullable=True)  # the key's own rule text
+    guard_filter: Mapped[str | None] = mapped_column(String(100), nullable=True)  # a shipped rule set's name
+    max_reply_tokens: Mapped[int | None] = mapped_column(Integer, nullable=True)  # caps the client's num_predict
 
 
 class UsageEventRow(Base):
@@ -50,4 +60,6 @@ class UsageEventRow(Base):
     output_tokens: Mapped[int] = mapped_column(Integer, default=0)
     wall_seconds: Mapped[float] = mapped_column(Float, default=0.0)
     status: Mapped[str] = mapped_column(String(16))
+    # The rule that blocked the reply ("emergency" for the emergency message); never any text (0004).
+    blocked_rule: Mapped[str | None] = mapped_column(String(100), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())

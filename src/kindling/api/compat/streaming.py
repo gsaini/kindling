@@ -29,6 +29,7 @@ from fastapi import Request
 from starlette.responses import Response
 from starlette.types import Receive, Scope, Send
 
+from ...guardrails import ReplyGuard
 from ...llm import ChatModel, Message, ModelEvent, Usage
 from ...usage import UsageEvent
 from ..deps import Principal, Services
@@ -90,12 +91,19 @@ class Meter:
     """One UsageEvent per request; `record()` is called exactly once, from a finally."""
 
     def __init__(
-        self, svc: Services, principal: Principal, endpoint: str, model_id: str, call: ModelCall | None = None
+        self,
+        svc: Services,
+        principal: Principal,
+        endpoint: str,
+        model_id: str,
+        call: ModelCall | None = None,
+        guard: ReplyGuard | None = None,
     ):
         self.svc = svc
         self.event = UsageEvent.for_principal(principal, endpoint, model_id, status="stopped")
         self.started = time.perf_counter()
         self.call = call
+        self.guard = guard  # tells the event which rule, if any, blocked a reply
 
     def finish(self, usage: Usage | None, *, error: bool = False) -> None:
         if usage is not None:
@@ -110,6 +118,8 @@ class Meter:
             usage = self.call.usage or (self.call.estimated_usage() if self.call.streamed_chars else None)
             if usage is not None:
                 self.event.prompt_tokens, self.event.output_tokens = usage.prompt_tokens, usage.output_tokens
+        if self.guard is not None:
+            self.event.blocked_rule = self.guard.blocked_rule  # the rule's name only, never the text
         with anyio.CancelScope(shield=True):
             await self.svc.usage.record(self.event)
 

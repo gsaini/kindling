@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 from fastapi import Depends, HTTPException, Request, status
 
 from ..config import Settings
+from ..guardrails import Policy
 from ..llm import ChatModel, ModelNotAllowed, ModelRegistry, ModelSpec, UnknownModel
 from ..store import ConversationStore
 from ..tools import ToolRegistry
@@ -25,6 +26,8 @@ class Principal:
     key_id: str | None = None  # None for the bootstrap key and when auth is disabled
     scopes: frozenset[str] = frozenset({"chat"})
     models: frozenset[str] | None = None  # model allowlist; None: every model
+    # The key's guardrail policy; None: none (also the bootstrap key and LOCAL). Not in the repr: it holds rule text.
+    policy: Policy | None = field(default=None, repr=False)
 
     def can(self, scope: str) -> bool:
         return scope in self.scopes or "admin" in self.scopes

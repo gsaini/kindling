@@ -14,6 +14,10 @@ A request carries a key as `Authorization: Bearer <key>` or `x-api-key: <key>`. 
 
 Then per key: requests per minute (429 + Retry-After) and, for requests that run the model, the
 daily token quota (429 until midnight UTC). Both are counted in this process.
+
+A key's guardrail policy is resolved here, onto `Principal.policy` (None for a key without one, the
+bootstrap key and LOCAL). If a stored policy can't be resolved, for example a rule set that a later
+release removed, every request with that key gets a 500: a guardrail is never silently dropped.
 """
 
 from __future__ import annotations
@@ -26,7 +30,7 @@ from typing import TYPE_CHECKING, Protocol
 
 from fastapi import HTTPException, Request, status
 
-from .keys import KEY_PREFIX, KeyService, hash_key, now_utc, service_for
+from .keys import KEY_PREFIX, KeyService, PolicyUnavailable, hash_key, now_utc, resolve_policy, service_for
 
 if TYPE_CHECKING:
     from .api.deps import Principal
@@ -98,6 +102,16 @@ class KeyAuthenticator:
         state = key.state(now)
         if state != "active":
             raise _unauthorized(f"key {key.id} ({key.owner}/{key.name}) is {state}")
+        try:
+            policy = resolve_policy(key)
+        except PolicyUnavailable as error:
+            log.error(
+                "refused key %s (%s/%s): its guardrail policy can't be loaded (%s)", key.id, key.owner, key.name, error
+            )
+            raise HTTPException(
+                status.HTTP_500_INTERNAL_SERVER_ERROR,
+                "this key's guardrail policy can't be loaded on this server; ask the admin to check it",
+            ) from None
 
         self._limit(str(key.id), key.rate_limit_per_minute or self.settings.rate_limit_per_minute)
         if key.daily_token_limit is not None and spends_tokens(request):
@@ -109,7 +123,9 @@ class KeyAuthenticator:
                     (tomorrow - now).total_seconds(),
                 )
         await self.service.touch(key, now)
-        return Principal(owner=key.owner, name=key.name, key_id=str(key.id), scopes=key.scopes, models=key.models)
+        return Principal(
+            owner=key.owner, name=key.name, key_id=str(key.id), scopes=key.scopes, models=key.models, policy=policy
+        )
 
     def _limit(self, bucket: str, per_minute: int) -> None:
         wait = self.service.limiter.hit(bucket, per_minute)

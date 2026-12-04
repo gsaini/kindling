@@ -9,6 +9,10 @@ Events go to the `usage_events` table (SqlStore) or a list in memory (MemoryStor
 written as it happens: a model call takes seconds, so one INSERT per call costs nothing worth
 batching, and nothing is lost if the process dies. The recorder also feeds the per-key daily
 token counters that kindling.auth checks quotas against (see kindling.keys).
+
+`summary(blocked=True)` lists replies a key's guardrail policy blocked: counts and tokens per key and
+rule. It carries no text, since usage never stores any. Ordinary summaries count blocked requests like
+any other, since a blocked reply still cost its tokens.
 """
 
 from __future__ import annotations
@@ -47,6 +51,9 @@ class UsageEvent:
     wall_seconds: float = 0.0
     status: Literal["ok", "error", "stopped"] = "ok"
     created_at: datetime = field(default_factory=lambda: datetime.now(UTC))
+    # The rule that blocked a reply in this request ("emergency" for the emergency message), or None.
+    # Only the name is kept: never the reply, the patient's message or the fallback.
+    blocked_rule: str | None = None
 
     @classmethod
     def for_principal(cls, principal: Principal, endpoint: str, model: str, **kwargs) -> UsageEvent:
@@ -89,7 +96,38 @@ class UsageLog(Protocol):
         since: datetime | None = None,
         until: datetime | None = None,
         group_by: GroupBy | None = None,
+        blocked: bool = False,
     ) -> list[dict[str, Any]]: ...
+
+
+def _check_blocked(blocked: bool, group_by: GroupBy | None) -> None:
+    if blocked and group_by is not None:
+        raise ValueError("blocked replies are grouped by key and rule; leave out group_by")
+
+
+def _blocked_order(row: dict[str, Any]) -> tuple:
+    """One order for both logs, decided here rather than by the database's collation."""
+    return (row["owner"], row["key_name"], row["key_id"] or "", row["blocked_rule"])
+
+
+def _blocked_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Blocked-reply groups in their final shape: key, rule, the count and the tokens. No text fields."""
+    out = []
+    for r in rows:
+        prompt, output = int(r["prompt_tokens"]), int(r["output_tokens"])
+        out.append(
+            {
+                "owner": r["owner"],
+                "key_id": str(r["key_id"]) if r["key_id"] else None,
+                "key_name": r["key_name"],
+                "blocked_rule": r["blocked_rule"],
+                "requests": int(r["requests"]),
+                "prompt_tokens": prompt,
+                "output_tokens": output,
+                "tokens": prompt + output,
+            }
+        )
+    return sorted(out, key=_blocked_order)
 
 
 def _totals(rows: list[UsageEvent]) -> dict[str, Any]:
@@ -117,7 +155,10 @@ class MemoryUsageLog:
     async def tokens_since(self, key_id: str, since: datetime) -> int:
         return sum(e.tokens for e in self.events if e.key_id == key_id and e.created_at >= since)
 
-    async def summary(self, *, owner=None, key_id=None, since=None, until=None, group_by=None) -> list[dict[str, Any]]:
+    async def summary(
+        self, *, owner=None, key_id=None, since=None, until=None, group_by=None, blocked=False
+    ) -> list[dict[str, Any]]:
+        _check_blocked(blocked, group_by)
         chosen = [
             e
             for e in self.events
@@ -125,7 +166,26 @@ class MemoryUsageLog:
             and (key_id is None or e.key_id == key_id)
             and (since is None or e.created_at >= since)
             and (until is None or e.created_at < until)
+            and (not blocked or e.blocked_rule)
         ]
+        if blocked:
+            by_rule: dict[tuple, list[UsageEvent]] = {}
+            for event in chosen:
+                by_rule.setdefault((event.owner, event.key_id, event.key_name, event.blocked_rule), []).append(event)
+            return _blocked_rows(
+                [
+                    {
+                        "owner": o,
+                        "key_id": k,
+                        "key_name": n,
+                        "blocked_rule": rule,
+                        "requests": len(rows),
+                        "prompt_tokens": sum(e.prompt_tokens or 0 for e in rows),
+                        "output_tokens": sum(e.output_tokens or 0 for e in rows),
+                    }
+                    for (o, k, n, rule), rows in by_rule.items()
+                ]
+            )
         groups: dict[tuple, list[UsageEvent]] = {}
         labels: dict[tuple, dict[str, Any]] = {}
         for event in chosen:
@@ -173,6 +233,7 @@ class SqlUsageLog:
                     wall_seconds=event.wall_seconds or 0.0,
                     status=event.status,
                     created_at=event.created_at,
+                    blocked_rule=event.blocked_rule[:100] if event.blocked_rule else None,
                 )
             )
 
@@ -183,9 +244,14 @@ class SqlUsageLog:
         async with self.sessions() as session:
             return int(await session.scalar(query) or 0)
 
-    async def summary(self, *, owner=None, key_id=None, since=None, until=None, group_by=None) -> list[dict[str, Any]]:
+    async def summary(
+        self, *, owner=None, key_id=None, since=None, until=None, group_by=None, blocked=False
+    ) -> list[dict[str, Any]]:
+        _check_blocked(blocked, group_by)
         row = UsageEventRow
-        if group_by == "key":
+        if blocked:
+            keys = labels = [row.owner, row.key_id, row.key_name, row.blocked_rule]
+        elif group_by == "key":
             keys = [row.owner, row.key_id]
             labels = [*keys, func.max(row.key_name).label("key_name")]
         elif group_by == "model":
@@ -202,7 +268,11 @@ class SqlUsageLog:
             func.coalesce(func.sum(row.output_tokens), 0).label("output_tokens"),
             func.coalesce(func.sum(row.wall_seconds), 0.0).label("wall_seconds"),
         ]
+        if blocked:
+            metrics = metrics[:1] + metrics[2:4]  # the count and the tokens
         query = select(*labels, *metrics)
+        if blocked:
+            query = query.where(row.blocked_rule.is_not(None))
         if owner is not None:
             query = query.where(row.owner == owner)
         if key_id is not None:
@@ -215,6 +285,8 @@ class SqlUsageLog:
             query = query.group_by(*keys).order_by(*keys)
         async with self.sessions() as session:
             result = (await session.execute(query)).mappings().all()
+        if blocked:
+            return _blocked_rows([dict(r) for r in result])
         out = []
         for r in result:
             item = dict(r)

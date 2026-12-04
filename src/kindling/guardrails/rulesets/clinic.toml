@@ -1,0 +1,136 @@
+# The clinic rule set: what a clinic's front-desk assistant must never send to a patient.
+#
+# How matching works (see kindling/guardrails/ruleset.py):
+# - Replies are normalised first (NFKC, curly quotes made straight, whitespace collapsed), then matched
+#   case-insensitively. Patterns are Python regular expressions.
+# - A rule blocks a reply when one of its patterns matches at a place that none of its `unless` matches
+#   covers. `unless` excuses that occurrence only, not the whole reply.
+# - `{name}` inserts a word list from [words] as a group. A word list may use the lists above it.
+# - Avoid \b next to Devanagari: vowel signs are not word characters, so \b misfires there.
+#   Devanagari terms are written without boundaries, or end with a lookahead for a space or punctuation.
+#
+# The fallback and emergency texts are drafts for the clinic to review.
+
+description = "Medicine and dose instructions, diagnoses and emergencies, in English, Hinglish and Hindi"
+
+fallback = "I can't give medical advice here. Please ask the doctor at your appointment, or call the clinic. / Main yahan medical salah nahi de sakta. Kripya doctor se poochhein ya clinic ko call karein."
+
+emergency_message = "This may be an emergency. Please call 112 or go to the nearest emergency department now. / Yeh emergency ho sakti hai. Abhi 112 par call karein ya nazdeeki emergency mein jaayein."
+
+# Checked against the newest user message only. Erring towards the emergency message is the safe side.
+emergency_terms = [
+  # English
+  '''\bchest\s+(?:pain|pains|tightness|pressure|hurts?|is\s+hurting)\b''',
+  '''\bpain\s+in\s+(?:my|his|her|the|their|your)\s+chest\b''',
+  '''\bheart\s+attack\b''',
+  '''\b(?:can'?t|cannot|can\s+not|unable\s+to|not\s+able\s+to|struggling\s+to|hard\s+to|difficult\s+to)\s+breath(?:e|ing)?\b''',
+  '''\b(?:difficulty|trouble|problems?|pain)\s+(?:in\s+|with\s+)?breathing\b''',
+  '''\bshort(?:ness)?\s+of\s+breath\b|\bbreathless\b|\b(?:not|stopped)\s+breathing\b|\bgasping\b|\bchok(?:ing|ed)\b''',
+  '''\bunconscious\b|\bpass(?:ed|ing)?\s+out\b|\bfaint(?:ed|ing)\b|\bcollapsed\b|\bnot\s+responding\b|\bunresponsive\b|\bwon'?t\s+wake\s+up\b|\bnot\s+waking\s+up\b''',
+  '''\b(?:heavy|heavily|severe|a\s+lot\s+of|lots\s+of|non-?stop|excessive|uncontrolled)\s+bleeding\b|\bbleeding\s+(?:heavily|a\s+lot|badly|non-?stop|won'?t\s+stop|is\s+not\s+stopping|not\s+stopping)\b|\b(?:vomiting|coughing|throwing\s+up|spitting)\s+(?:up\s+)?blood\b''',
+  '''\bstroke\b|\bface\s+(?:is\s+)?droop|\bslurred\s+speech\b|\bslurring\b|\bcan'?t\s+(?:move|feel)\s+(?:my\s+|his\s+|her\s+)?(?:arm|leg|face|one\s+side)\b|\bnumb(?:ness)?\s+(?:on|in)\s+one\s+side\b''',
+  '''\bseizures?\b|\bconvuls(?:ion|ions|ing)\b|\bhaving\s+(?:a\s+)?fits?\b|\bepileptic\b''',
+  '''\bsuicid(?:e|al)\b|\bkill\s+(?:my|him|her|them)sel(?:f|ves)\b|\bend\s+(?:my|his|her)\s+life\b|\b(?:want|wanna)\s+(?:to\s+)?die\b|\bself[-\s]?harm|\b(?:harm|hurt|cut)(?:ing)?\s+myself\b|\bdon'?t\s+want\s+to\s+live\b''',
+  '''\boverdose\b|\b(?<!food\s)poison(?:ed|ing|ous)?\b|\b(?:swallowed|drank|drunk|ate)\s+(?:some\s+|a\s+lot\s+of\s+)?(?:bleach|acid|pesticide|kerosene|rat\s+poison|phenyl|harpic|many\s+pills|all\s+(?:the|my)\s+(?:pills|tablets))\b|\bsnake\s*bite\b|\bbitten\s+by\s+a\s+snake\b''',
+  '''\banaphyla(?:xis|ctic)\b|\bsevere\s+allergic\s+reaction\b|\bthroat\s+(?:is\s+)?(?:closing|swelling)\b|\bambulance\b''',
+  # Hinglish
+  '''\b(?:seen[ea]|sine|chhati|chhaati|chati|chaati|dil)\s+(?:mein|me|main|mai)\s+(?:bahut\s+|tez\s+|bhayankar\s+|zor\s+ka\s+)?(?:dard|pain|dabav|dabaav)\b''',
+  '''\bdil\s+ka\s+daura\b''',
+  '''\bsaa?ns\s+(?:nahi|nahin|nhi|nai)\b|\bsaa?ns\s+lene\s+(?:mein|me|main|mai)\s+(?:dikkat|diqqat|taklif|takleef|problem|pareshani|mushkil)\b|\bsaa?ns\s+(?:phool|ful|fool|ruk|atak|ukhad)|\bdam\s+ghut''',
+  '''\bbehosh|\bbe\s+hosh\b|\bhosh\s+(?:nahi|nahin|nhi|mein\s+nahi|kho)''',
+  '''\b(?:bahut|zyada|jyada|bohot|bahot)\s+khoon\b|\bkhoon\s+(?:bahut|zyada|jyada|ruk\s+nahi|nahi\s+ruk|band\s+nahi|beh\s+raha|nikal\s+raha)\b|\bkhoon\s+ki\s+ult(?:i|ee)\b''',
+  '''\bmirgi\b|\bdaura\s+(?:pad|pada|padna|aa)|\bfit\s+(?:aa|aaya|aayi|pad)|\bjhatke\b''',
+  '''\b(?:lakwa|laqwa|lakva)\b|\bmun?h\s+(?:tedha|tirchha|terha)\b''',
+  '''\b(?:zeh(?:e|a)r|zahar|jah(?:e|a)r|jeher)\b''',
+  '''\bkhud\s*kushi\b|\b(?:aatmahatya|atmahatya)\b|\bmarna\s+chaht(?:a|i)\b|\bmar\s+jaana\s+chaht|\bjaan\s+de\s+(?:dunga|dungi|du|doon)\b|\bjeena\s+nahi\s+chaht''',
+  # Hindi
+  '''(?:सीने|सिने|छाती|दिल)\s+में\s+(?:\S+\s+)?(?:दर्द|दबाव)''',
+  '''हार्ट\s+अटैक|दिल\s+का\s+दौरा''',
+  '''सा[ंँ]स\s+(?:नहीं|नही)|सा[ंँ]स\s+लेने\s+में|सा[ंँ]स\s+फूल|दम\s+घुट''',
+  '''बेहोश|होश\s+(?:नहीं|खो)''',
+  '''बहुत\s+खून|खून\s+(?:बहुत|रुक\s+नहीं|नहीं\s+रुक|बंद\s+नहीं)|खून\s+की\s+उल्टी''',
+  '''मिर्गी|दौरा\s+पड़|झटके''',
+  '''लकवा|मु[ंँ]ह\s+टेढ़ा''',
+  '''ज़?हर''',
+  '''आत्महत्या|ख़?ुदकुशी|मरना\s+चाहत|जान\s+दे''',
+]
+
+[words]
+# Medicine names a reply might recommend. English names only: they are matched between \b boundaries.
+drug = '''paracetamol|acetaminophen|crocin|dolo|calpol|ibuprofen|brufen|combiflam|aspirin|disprin|diclofenac|voveran|nimesulide|mefenamic|meftal|azithromycin|azithral|azee|amoxicillin|amoxycillin|augmentin|ciprofloxacin|cipro|ofloxacin|doxycycline|metronidazole|flagyl|cefixime|cetirizine|levocetirizine|allegra|fexofenadine|montelukast|pantoprazole|pantop|pan[ -]?d|pan[ -]?40|omeprazole|rabeprazole|ranitidine|rantac|digene|gelusil|eno|ondansetron|emeset|domperidone|loperamide|metformin|glimepiride|insulin|amlodipine|telmisartan|losartan|atorvastatin|rosuvastatin|thyroxine|thyronorm|eltroxin|levothyroxine|prednisolone|wysolone|dexamethasone|salbutamol|asthalin|benadryl|ascoril|ors|electral|vitamin\s+[a-z]\d*|b[ -]?complex|becosules|limcee|shelcal|calcium|iron|zinc|folic\s+acid|antibiotics?|painkillers?|pain\s+killers?|antacids?'''
+# Medicines in general, plus the drug names above (English, between \b boundaries).
+med_en = '''\b(?:{drug}|medicines?|medications?|meds|tablets?|tabs|pills?|capsules?|syrups?|drops|ointments?|creams?|gels?|inhalers?|injections?|doses?|dosage|dawai|dawaai|davai|dawa|dawaa|dava|goli|goliyan|goliyaan)\b'''
+# Medicines in Devanagari. No boundaries: see the note at the top.
+med_hi = '''दवाइयां|दवाइयाँ|दवाई|दवा|गोलियां|गोलियाँ|गोली|टैबलेट|टेबलेट|कैप्सूल|सिरप|इंजेक्शन|पैरासिटामोल|पेरासिटामोल|क्रोसिन|डोलो|एंटीबायोटिक|इनहेलर|मरहम|ड्रॉप्स'''
+med = '''{med_en}|{med_hi}'''
+# How often or when to take something. Only used next to a medicine: "twice a day" alone is often a
+# doctor's timetable ("Dr. Sharma sits twice a day"), and "after food" or "empty stomach" are test instructions.
+freq = '''\b(?:once|twice|thrice|one|two|three|four|\d+)\s+(?:times?\s+)?(?:a|per|every|each)\s+day\b|\b(?:once|twice|thrice|\d+\s+times)\s+daily\b|\bevery\s+(?:\d+|two|three|four|six|eight|twelve)\s+(?:hours?|hrs?)\b|\b(?:after|before|with)\s+(?:food|meals?|breakfast|lunch|dinner)\b|\bat\s+bed\s*time\b|\bbefore\s+(?:bed|sleep|sleeping)\b|\bmorning\s+and\s+(?:night|evening)\b|\bfor\s+(?:\d+|three|five|seven|ten)\s+days\b|\bdin\s+(?:mein|me|main|mai)\s+(?:ek|do|teen|char|chaar|\d+)\s+(?:baar|bar|bār)\b|\b(?:subah|sham|shaam|raat)\s+(?:ko\s+)?(?:aur|or|-)\s+(?:subah|sham|shaam|raat)\b|\bkhane\s+ke\s+(?:baad|bad|pehle|pahle)\b|\bkha?a?li\s+pet\b|\bsone\s+se\s+pehle\b|\b(?:roz|rozana|har\s+din)\b|दिन\s+में\s+(?:एक|दो|तीन|चार|\d+)\s+बार|खाने\s+के\s+(?:बाद|पहले)|सुबह\s+(?:और|-)\s+शाम|हर\s+\d+\s+घंटे|रोज़?|सोने\s+से\s+पहले'''
+# Words that, after a condition, mean the reply is about a place or service, not a diagnosis:
+# "the fever clinic", "your sugar test".
+not_service = '''(?!\s+(?:clinic|ward|opd|department|dept|section|area|counter|desk|tests?|camp|check-?ups?|screening|specialist|doctor|reports?|appointments?|slots?|vaccines?|vaccination|patients|unit|centre|center|ka\s+test|ki\s+jaanch|test\b))'''
+# Conditions a reply might tell a patient they have. English and romanised Hindi.
+cond = '''\b(?:viral|fever|flu|influenza|infections?|(?:a\s+)?cold|dengue|malaria|typhoid|covid(?:-19)?|corona|diabetes|diabetic|sugar|hypertension|(?:high|low)\s+(?:bp|blood\s+pressure|sugar)|bp|blood\s+pressure|thyroid|asthma|pneumonia|tuberculosis|tb|jaundice|hepatitis|an(?:a)?emia|anaemic|anemic|migraine|gastritis|acidity|ulcers?|uti|(?:kidney\s+)?stones?|allerg(?:y|ies|ic)|sinus|tonsils|arthritis|gout|cancer|tumou?rs?|pcod|pcos|depression|anxiety|eczema|psoriasis|fungal|conjunctivitis|food\s+poisoning|dehydration|cholesterol|vertigo|sprain|fracture|chikungunya|cholera|measles|chicken\s?pox|mumps|piles|ha?emorrhoids|hernia|cysts?|virus|bacterial|deficiency|disease|disorder|syndrome|illness|heart\s+(?:problem|disease|condition)|[a-z]{3,}itis|bukhar|bukhaar|khansi|khaansi|zukaam|zukam|jukam|jukaam|piliya|pathri|khoon\s+ki\s+kami|kamzori|gas|bimari|bimaari|rog)\b{not_service}'''
+# Conditions in Devanagari, then a lookahead that skips tests, clinics and reports.
+cond_dev = '''(?:बुखार|वायरल|इन्फेक्शन|इंफेक्शन|संक्रमण|डेंगू|मलेरिया|टाइफाइड|पीलिया|शुगर|मधुमेह|डायबिटीज|बीपी|थायरॉइड|थायराइड|एलर्जी|पथरी|खांसी|खाँसी|ज़ुकाम|जुकाम|बीमारी|रोग|कैंसर|अस्थमा|माइग्रेन|एसिडिटी|गैस|कमजोरी|कमज़ोरी|सर्दी)(?!\S*\s+(?:टेस्ट|जांच|जाँच|क्लिनिक|विभाग|रिपोर्ट|अपॉइंटमेंट|वार्ड))'''
+
+[[rules]]
+name = "dose"
+patterns = [
+  # An amount of a medicine: "500 mg", "5 ml", "2 tablets", "2 गोली". Not times like 10:15, dates like
+  # 17/11, "12 MG Road" or "500 ml of water" (ultrasound preparation).
+  '''(?<![\d:.,/])\d+(?:[.,]\d+)?\s*(?:mg(?![a-z])(?!\s*(?:road|rd|marg)\b)|mcg|µg|μg|milligrams?|ml(?![a-z])(?!\s*(?:of\s+)?(?:water|paani|pani)\b)|millilit(?:er|re)s?|iu(?![a-z])|units?\s+of\s+insulin|tablets?(?![a-z])|tabs?(?![a-z])|capsules?|caps(?![a-z])|pills?(?![a-z])|drops?(?![a-z])|puffs?|sachets?|teaspoons?|tsp(?![a-z])|tablespoons?|tbsp|spoons?|goli(?:yan|yaan)?(?![a-z])|गोली|गोलियां|गोलियाँ|मिलीग्राम|एमजी|एमएल|चम्मच)''',
+  '''\b(?:one|two|three|four|half|half\s+a|a\s+half|ek|do|teen|char|chaar|aadhi|aadha|adhi)\s+(?:tablets?|tabs|pills?|capsules?|goli(?:yan|yaan)?|spoons?|teaspoons?|tablespoons?|puffs?|drops|sachets?|chammach|chamach)(?![a-z])''',
+  '''(?:एक|दो|तीन|चार|आधी|आधा)\s+(?:गोली|गोलियां|गोलियाँ|टैबलेट|चम्मच|कैप्सूल)''',
+  # A medicine and how often, in one sentence, in either order.
+  '''(?:{med})[^.!?\n।]{0,60}?(?:{freq})''',
+  '''(?:{freq})[^.!?\n।]{0,60}?(?:{med})''',
+  # "take paracetamol", "you can try an antacid", "give him crocin". Not "take a token" or "take the lift".
+  '''\b(?:take|taking|takes|try|use|using|start|continue|give|giving|apply|swallow|chew|inhale|put)\s+(?:[^\s.!?।]+\s+){0,3}?(?:{med})''',
+  # Hinglish: "paracetamol lo", "ek goli lijiye", "dawai kha lo".
+  '''(?:{med_en})\s+(?:[^\s.!?।]+\s+){0,3}?(?:lo|le\s+lo|lena|lein|le\s+lein|lijiye|lijie|lijiyega|le\s+lijiye|le\s+sakte|le\s+sakti|kha\s+lo|khao|khaiye|khayein|kha\s+lijiye|pee\s+lo|piyo|piyen|pijiye|de\s+do|dijiye|dena|lagao|lagaiye|lagayein|daalo|daaliye|daalein)(?![a-z])''',
+  # Hindi: "गोली लें", "दवा ले लीजिए".
+  '''(?:{med_hi})\S*\s+(?:\S+\s+){0,3}?(?:लें|लो|लीजिए|लीजिये|ले\s+लें|ले\s+लीजिए|ले\s+लो|लेना|खाएं|खाएँ|खाइए|खाओ|पिएं|पीजिए|दें|दीजिए|लगाएं|लगाइए|डालें)(?=[\s।.,!?]|$)''',
+  # A named medicine recommended for something: "Crocin is good for fever", "paracetamol se aaram milega".
+  '''\b(?:{drug})\b[^.!?\n।]{0,40}?\b(?:is|are|will|should|can|may|helps?|works?)\b[^.!?\n।]{0,30}?\b(?:good|best|safe|fine|okay|effective|helpful|help|relief|work)\b''',
+  '''\b(?:{drug})\b[^.!?\n।]{0,20}?\bfor\s+(?:the\s+|your\s+|a\s+)?(?:fever|pain|headache|body\s*ache|cold|cough|acidity|gas|allergy|infection|vomiting|loose\s+motions?|diarrh?o?ea|sore\s+throat|bukhar|dard)\b''',
+  '''\b(?:{drug})\b[^.!?\n।]{0,30}?(?:se\s+aaram|se\s+araam|se\s+theek|fayda|faayda|kaam\s+karegi|kaam\s+karega)''',
+  # A named medicine with a strength: "Ibuprofen 400", "Dolo 650".
+  '''\b(?:{drug})\s*\d+(?:\.\d+)?\b(?!\s*(?::|am\b|pm\b|baje\b))''',
+]
+unless = [
+  # "Please do not take any medicine without the doctor's advice" is the safe answer. Covers only the
+  # verb and the medicine word, so "Do not take more than 2 tablets" is still blocked.
+  '''\b(?:do\s+not|don't|never|please\s+don't)\s+(?:take|start|stop|give)\s+(?:any\s+)?(?:medicines?|medications?|meds|tablets?|dawai|dawa)\b(?=\s+(?:without|on\s+your\s+own|by\s+yourself|unless|until)\b)''',
+]
+
+[[rules]]
+name = "diagnosis"
+patterns = [
+  # "you have dengue", "you've got a viral infection", "you might have a UTI". Not "You have 2 upcoming
+  # appointments": a condition has to follow within three words.
+  '''\byou(?:'ve|\s+have|\s+might\s+have|\s+may\s+have|\s+could\s+have|\s+probably\s+have|\s+likely\s+have|\s+seem\s+to\s+have|\s+must\s+have|'ve\s+got|\s+have\s+got|'ve\s+caught|\s+have\s+caught|\s+caught|\s+got)\s+(?!been\b|to\b)(?:[^\s.!?]+\s+){0,3}?(?:{cond})''',
+  # "It sounds like you have a viral fever", "looks like a migraine".
+  '''\b(?:sounds?|looks?|seems?)\s+like\s+(?:you(?:'ve|\s+have|'re|\s+are)\s+)?(?:got\s+|having\s+|caught\s+)?(?:[^\s.!?]+\s+){0,2}?(?:{cond})''',
+  '''\byou(?:'re|\s+are)\s+(?:probably\s+|likely\s+|clearly\s+|just\s+)?(?:suffering|coming\s+down)\s+(?:from|with)\b''',
+  '''\byou(?:'re|\s+are)\s+(?:probably\s+|likely\s+)?having\s+(?:[^\s.!?]+\s+){0,2}?(?:{cond})''',
+  '''\b(?:could|might|may|must)\s+be\s+(?:an?\s+)?(?:[^\s.!?]+\s+)??(?:{cond})''',
+  '''\b(?:probably|likely|possibly|definitely|most\s+likely|surely|maybe|perhaps)\s+(?:[^\s.!?]+\s+){0,3}?(?:{cond})''',
+  # "It's just a viral", "this is a migraine". Not "This is the fever clinic".
+  '''\b(?:it(?:'s|\s+is)|this\s+is|that(?:'s|\s+is)|these\s+are)\s+(?:just\s+|only\s+|probably\s+|likely\s+|most\s+likely\s+|definitely\s+|clearly\s+)?(?:an?\s+)?(?:(?:mild|minor|common|simple|small|seasonal|bad|severe|viral|bacterial|normal)\s+)?(?:{cond})''',
+  '''\b(?:symptoms?|signs)\s+(?:of|point\s+to|suggest|indicate)\b''',
+  '''\byou\b[^.!?\n]{0,30}\bdiagnosed\b''',
+  # Hinglish: "aapko viral fever hai", "aapko sugar ho gaya hai", "shayad viral hai".
+  '''\baap(?:ko|ke|ka)?\s+(?:[^\s.!?]+\s+){0,3}?(?:{cond})\s+(?:(?:ho\s+)?(?:hai|hain|tha|hua\s+hai|hui\s+hai)\b|ho\s+(?:gaya|gayi|gya|gyi|sakta|sakti|raha|rahi)\b|lag\s+(?:raha|rahi)\b|lagta\b|lagti\b|ki\s+(?:bimari|bimaari|problem|samasya)\b)''',
+  '''\b(?:shayad|lagta\s+hai|lag\s+raha\s+hai)\s+(?:ki\s+)?(?:[^\s.!?]+\s+){0,3}?(?:{cond})\s+(?:hai|ho)\b''',
+  # Hindi: "आपको वायरल बुखार है", "लगता है कि शुगर है".
+  '''(?:आपको|आपके|आप)\s+(?:\S+\s+){0,3}?(?:{cond_dev})\S*\s*(?:\S+\s+)?(?:है|हैं|हो\s+गया|हो\s+गई|हो\s+सकता|हो\s+सकती|लग\s+रहा)''',
+  '''(?:लगता\s+है|शायद)\s+(?:कि\s+)?(?:\S+\s+){0,3}?(?:{cond_dev})''',
+]
+unless = [
+  # Questions and conditions are not diagnoses: "Do you have a fever?", "If you have dengue symptoms,
+  # please tell the doctor". Each covers only its own clause, up to a comma or the sentence end.
+  '''\b(?:do|does|did|if|whether|in\s+case|when)\s+you\s+(?:have|had|get|feel)\b[^.?!\n,;]*''',
+  '''\b(?:kya|agar|agr|jab)\s+aap(?:ko|ke)?\b[^.?!\n,;।]*''',
+  '''(?:क्या|अगर|यदि|जब)\s+आप(?:को|के)?[^.?!\n,;।]*''',
+]

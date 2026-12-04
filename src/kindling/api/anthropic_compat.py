@@ -22,9 +22,11 @@ from fastapi import APIRouter, Depends, FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, ConfigDict, Field
 
+from ..guardrails import Policy, ReplyGuard, apply_policy, newest_user_text
 from ..llm import ChatModel, Message, ModelEvent, ModelSpec, Usage
 from .compat import errors
 from .compat.errors import InvalidRequest
+from .compat.guarded import GuardedEncoder
 from .compat.streaming import (
     ClientGone,
     Meter,
@@ -239,14 +241,17 @@ def _resolve(svc: Services, principal: Principal, requested: str) -> tuple[Model
     return spec, model, requested
 
 
-def build_call(body: MessagesRequest, spec: ModelSpec, model: ChatModel) -> ModelCall:
+def build_call(body: MessagesRequest, spec: ModelSpec, model: ChatModel, policy: Policy | None = None) -> ModelCall:
     messages = to_ollama_messages(body.system, body.messages)
     tools, messages = _tools(body, messages)
-    check_context(messages, tools, spec.num_ctx, anthropic=True)
     options: dict[str, Any] = {"num_predict": body.max_tokens}
     for name in ("temperature", "top_p", "top_k"):
         if getattr(body, name) is not None:
             options[name] = getattr(body, name)
+    # The key's safety rule goes first in the system prompt, ahead of `system` (and the tool_choice
+    # hint); the reply-length cap lowers num_predict. With no policy both come back unchanged.
+    messages, capped = apply_policy(messages, options, policy)
+    check_context(messages, tools, spec.num_ctx, anthropic=True)
     # stop_sequences are not passed to the model: see StopScanner.
     return ModelCall(
         model=model,
@@ -254,7 +259,7 @@ def build_call(body: MessagesRequest, spec: ModelSpec, model: ChatModel) -> Mode
         tools=tools,
         think=_think(body.thinking, spec),
         format=_format(body.output_config),
-        options=options,
+        options=capped or options,
     )
 
 
@@ -325,6 +330,13 @@ class _Blocks:
 
     def end(self) -> list[tuple]:
         return self._close()
+
+    def stopped_by(self, sequence: str, chars: int) -> None:
+        """A GuardedEncoder found a stop sequence before holding the text (it scans for them itself,
+        so this object is built without them): finish exactly as if it had been found here."""
+        self.scanner.hit = sequence
+        self.finished = True
+        self.usage = Usage(prompt_tokens=self.input_estimate, output_tokens=estimate_tokens(chars))
 
     def stop_reason(self) -> tuple[str, str | None]:
         if self.scanner.hit is not None:
@@ -412,6 +424,30 @@ class _EventEncoder:
     def heartbeat(self) -> bytes:
         return self._event({"type": "ping"})
 
+    def stopped_by(self, sequence: str, chars: int) -> None:
+        self.blocks.stopped_by(sequence, chars)
+
+
+def _guarded(content: list[dict[str, Any]], guard: ReplyGuard) -> list[dict[str, Any]]:
+    """A finished reply's content blocks on a filtered key: thinking dropped, and each run of text
+    (text blocks that only thinking separated count as one, as they do when streamed) checked, and
+    replaced by the fallback if it is blocked. Tool uses are kept as they are."""
+    kept: list[dict[str, Any]] = []
+    for block in content:
+        if block["type"] in ("thinking", "redacted_thinking"):
+            continue
+        if block["type"] == "text" and kept and kept[-1]["type"] == "text":
+            kept[-1] = {**kept[-1], "text": kept[-1]["text"] + block["text"]}
+        else:
+            kept.append(block)
+    out = []
+    for block in kept:
+        if block["type"] == "text":
+            text, _ = guard.release(block["text"])
+            block = {**block, "text": text}
+        out.append(block)
+    return out
+
 
 def _apply(ops: list[tuple], content: list[dict[str, Any]], partial: dict[int, str]) -> None:
     for op in ops:
@@ -437,14 +473,23 @@ async def messages(
     svc: Services = Depends(services),
 ) -> Response:
     spec, model, echoed = _resolve(svc, principal, body.model)
-    call = build_call(body, spec, model)
-    blocks = _Blocks(body.stop_sequences, body.max_tokens, _estimate_input(call.messages, call.tools))
+    call = build_call(body, spec, model, principal.policy)
+    # One guard per request; emergencies are decided from the newest user message (the client's).
+    guard = ReplyGuard(principal.policy, newest_user_text(call.messages))
+    held_stream = guard.active and body.stream
+    # A GuardedEncoder scans for stop sequences itself, before it holds the text, so its blocks don't.
+    stops = None if held_stream else body.stop_sequences
+    # max_tokens after the key's cap, so "max_tokens" means the cap was reached.
+    limit = call.options["num_predict"]
+    blocks = _Blocks(stops, limit, _estimate_input(call.messages, call.tools))
     message_id = f"msg_{uuid.uuid4().hex[:24]}"
-    meter = Meter(svc, principal, ENDPOINT, spec.id, call)
+    meter = Meter(svc, principal, ENDPOINT, spec.id, call, guard)
     headers = {"X-Kindling-Model": spec.id}
 
     if body.stream:
         encoder = _EventEncoder(message_id, echoed, blocks)
+        if held_stream:  # hold the reply until it is complete and checked; no thinking blocks
+            encoder = GuardedEncoder(encoder, guard, stops=body.stop_sequences)
         return ModelStreamResponse(
             call, encoder, meter, on_error=lambda e: errors.response_for("anthropic", e), headers=headers
         )
@@ -460,6 +505,8 @@ async def messages(
         try:
             await collect(request, call, feed)
             _apply(blocks.end(), content, partial)
+            if guard.active:  # checked before the JSON is built (and before usage is recorded)
+                content[:] = _guarded(content, guard)
             meter.finish(blocks.usage)
         except ClientGone:
             return Response(status_code=499)  # nobody is listening; usage is recorded as "stopped"
@@ -487,6 +534,7 @@ async def count_tokens(
     _resolve(svc, principal, body.model)
     messages = to_ollama_messages(body.system, body.messages)
     tools, messages = _tools(body, messages)
+    messages, _ = apply_policy(messages, None, principal.policy)  # the safety rule is part of the prompt
     return {"input_tokens": _estimate_input(messages, tools)}
 
 

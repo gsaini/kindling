@@ -91,3 +91,98 @@ async def test_sql_usage_summary(pg_schema):
         since = datetime.now(UTC) - timedelta(hours=1)
         assert (await log.summary(key_id=key_a, since=since))[0]["requests"] == 2
         assert (await log.summary(until=since))[0]["requests"] == 1
+
+
+# -- blocked replies: the same answers from both logs -------------------------------------------------
+
+CLINIC_A, CLINIC_B = "33333333-3333-3333-3333-333333333333", "44444444-4444-4444-4444-444444444444"
+
+
+def blocked_events(now: datetime) -> list[UsageEvent]:
+    two_days_ago = now - timedelta(days=2)
+    return [
+        UsageEvent("clinic", CLINIC_A, "whatsapp-dev", "/v1/messages", "nemotron", 12, 7, blocked_rule="dose"),
+        UsageEvent("clinic", CLINIC_A, "whatsapp-dev", "/v1/messages", "nemotron", 14, 9, blocked_rule="dose"),
+        UsageEvent("clinic", CLINIC_A, "whatsapp-dev", "/api/chat", "nemotron", 10, 5, blocked_rule="emergency"),
+        UsageEvent("clinic", CLINIC_A, "whatsapp-dev", "/v1/messages", "nemotron", 8, 4),  # passed
+        UsageEvent(
+            "clinic",
+            CLINIC_A,
+            "whatsapp-dev",
+            "/v1/messages",
+            "nemotron",
+            9,
+            3,
+            blocked_rule="diagnosis",
+            created_at=two_days_ago,
+        ),
+        UsageEvent(
+            "clinic",
+            CLINIC_B,
+            "front-desk",
+            "/v1/chat/completions",
+            "nemotron",
+            11,
+            6,
+            status="error",
+            blocked_rule="dose",
+        ),
+        UsageEvent("gopal", None, "bootstrap", "/api/chat", "nemotron", 5, 5, blocked_rule="other-patient"),
+        UsageEvent("gopal", None, "bootstrap", "/api/chat", "nemotron", 1, 1),
+    ]
+
+
+def row(owner, key_id, name, rule, requests, prompt, output) -> dict:
+    return {
+        "owner": owner,
+        "key_id": key_id,
+        "key_name": name,
+        "blocked_rule": rule,
+        "requests": requests,
+        "prompt_tokens": prompt,
+        "output_tokens": output,
+        "tokens": prompt + output,
+    }
+
+
+@pytest.fixture(params=["memory", "sql"])
+async def any_log(request):
+    if request.param == "memory":
+        yield MemoryUsageLog()
+        return
+    async with migrated_engine(*request.getfixturevalue("pg_schema")) as engine:
+        yield SqlUsageLog(engine)
+
+
+@pytest.mark.anyio
+async def test_blocked_summary_is_the_same_in_both_logs(any_log):
+    now = datetime.now(UTC)
+    for event in blocked_events(now):
+        await any_log.add(event)
+    day_ago = now - timedelta(days=1)
+
+    assert await any_log.summary(since=day_ago, blocked=True) == [
+        row("clinic", CLINIC_B, "front-desk", "dose", 1, 11, 6),
+        row("clinic", CLINIC_A, "whatsapp-dev", "dose", 2, 26, 16),
+        row("clinic", CLINIC_A, "whatsapp-dev", "emergency", 1, 10, 5),
+        row("gopal", None, "bootstrap", "other-patient", 1, 5, 5),
+    ]
+    assert await any_log.summary(owner="clinic", key_id=CLINIC_A, blocked=True) == [
+        row("clinic", CLINIC_A, "whatsapp-dev", "diagnosis", 1, 9, 3),
+        row("clinic", CLINIC_A, "whatsapp-dev", "dose", 2, 26, 16),
+        row("clinic", CLINIC_A, "whatsapp-dev", "emergency", 1, 10, 5),
+    ]
+    assert await any_log.summary(until=day_ago, blocked=True) == [
+        row("clinic", CLINIC_A, "whatsapp-dev", "diagnosis", 1, 9, 3)
+    ]
+    assert await any_log.summary(owner="nobody", blocked=True) == []
+
+    # Ordinary reports still count blocked requests and their tokens.
+    [total] = await any_log.summary()
+    assert (total["requests"], total["prompt_tokens"], total["output_tokens"]) == (8, 70, 40)
+    by_key = {r["key_name"]: r for r in await any_log.summary(group_by="key", since=day_ago)}
+    assert (by_key["whatsapp-dev"]["requests"], by_key["whatsapp-dev"]["tokens"]) == (4, 69)
+    assert await any_log.tokens_since(CLINIC_B, day_ago) == 17
+
+    with pytest.raises(ValueError, match="group_by"):
+        await any_log.summary(blocked=True, group_by="key")

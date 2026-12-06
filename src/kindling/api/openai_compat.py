@@ -18,10 +18,12 @@ from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, ConfigDict, Field
 
 from ..config import Settings
+from ..guardrails import Policy, ReplyGuard, apply_policy, newest_user_text
 from ..llm import ChatModel, Message, ModelEvent, ModelSpec, ToolCall, Usage
 from ..media import MediaLimits, find_ffmpeg, prepare, split_content, think_default
 from .compat import errors
 from .compat.errors import InvalidRequest
+from .compat.guarded import GuardedEncoder
 from .compat.streaming import (
     ClientGone,
     Meter,
@@ -270,21 +272,27 @@ def _options(body: ChatCompletionRequest) -> dict[str, Any]:
     return options
 
 
-async def build_call(body: ChatCompletionRequest, spec: ModelSpec, model: ChatModel, settings: Settings) -> ModelCall:
+async def build_call(
+    body: ChatCompletionRequest, spec: ModelSpec, model: ChatModel, settings: Settings, policy: Policy | None = None
+) -> ModelCall:
     if body.n not in (None, 1):
         raise InvalidRequest("only n=1 is supported", "n")
     limits = MediaLimits.from_settings(settings)
     messages = to_ollama_messages(body.messages, limits)
     await prepare(messages, spec, limits, ffmpeg=settings.ffmpeg or find_ffmpeg())
     tools, messages = _tools(body, messages)
+    think = _think(body, spec, messages)  # decided from the client's messages, as before
+    # The key's safety rule goes first in the system prompt, ahead of the client's (and the tool_choice
+    # hint); the reply-length cap lowers num_predict. With no policy both come back unchanged.
+    messages, options = apply_policy(messages, _options(body), policy)
     check_context(messages, tools, spec.num_ctx)
     return ModelCall(
         model=model,
         messages=messages,
         tools=tools,
-        think=_think(body, spec, messages),
+        think=think,
         format=_format(body.response_format),
-        options=_options(body),
+        options=options or {},
     )
 
 
@@ -410,15 +418,19 @@ async def chat_completions(
     svc: Services = Depends(services),
 ) -> Response:
     spec, model = svc.model_for(body.model, principal)
-    call = await build_call(body, spec, model, svc.settings)
-    limit = call.options.get("num_predict")
+    call = await build_call(body, spec, model, svc.settings, principal.policy)
+    limit = call.options.get("num_predict")  # after the key's cap, so "length" means the cap was reached
     completion_id = f"chatcmpl-{uuid.uuid4().hex[:24]}"
-    meter = Meter(svc, principal, ENDPOINT, spec.id, call)
+    # One guard per request; emergencies are decided from the newest user message (the client's).
+    guard = ReplyGuard(principal.policy, newest_user_text(call.messages))
+    meter = Meter(svc, principal, ENDPOINT, spec.id, call, guard)
     headers = {"X-Kindling-Model": spec.id}
 
     if body.stream:
         include_usage = bool((body.stream_options or {}).get("include_usage"))
         encoder = _ChunkEncoder(completion_id, spec.id, include_usage=include_usage, limit=limit)
+        if guard.active:  # hold the reply until it is complete and checked; no reasoning
+            encoder = GuardedEncoder(encoder, guard)
         return ModelStreamResponse(
             call, encoder, meter, on_error=lambda e: errors.response_for("openai", e), headers=headers
         )
@@ -427,6 +439,9 @@ async def chat_completions(
         reply = _Reply()
         try:
             await collect(request, call, reply.feed)
+            if guard.active:  # checked before the JSON is built (and before usage is recorded)
+                reply.content, _ = guard.release(reply.content)
+                reply.reasoning = ""
             meter.finish(reply.usage)
         except ClientGone:
             return Response(status_code=499)  # nobody is listening; usage is recorded as "stopped"

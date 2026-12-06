@@ -3,7 +3,8 @@
 A key looks like `kdl_<43 url-safe characters>` (32 random bytes). It is shown once, when it is
 created; only its SHA-256 is stored, so a database leak doesn't leak working keys. Each key belongs
 to an `owner` (whose conversations it sees) and has a `name` for the use case it was issued for
-("hearth", "claude-code", "evals"), plus scopes, a model allowlist and limits.
+("hearth", "claude-code", "evals"), plus scopes, a model allowlist and limits, and optionally a
+guardrail policy (see kindling.guardrails): a safety rule, an output filter and a reply-length cap.
 
 `service_for(store)` returns the one `KeyService` for a conversation store: the key store (Postgres
 for a SqlStore, memory otherwise), the usage log, a short lookup cache, the rate limiter and the
@@ -29,6 +30,8 @@ from typing import TYPE_CHECKING, Any, Literal, Protocol
 from sqlalchemy import or_, select, update
 from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker
 
+from . import guardrails
+from .guardrails import Policy
 from .store.auth_models import ApiKeyRow
 from .usage import MemoryUsageLog, Recorder, SqlUsageLog, UsageEvent, UsageLog
 
@@ -43,12 +46,19 @@ PREFIX_LENGTH = 12  # "kdl_" + 8 characters: enough to tell keys apart, far too 
 LABEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._@:-]{0,99}")
 LOOKUP_CACHE_SECONDS = 10.0  # how long another process's revocation (the CLI) can take to bite
 TOUCH_EVERY_SECONDS = 60.0  # last_used_at is written at most this often per key
+MAX_RULE_TEXT_CHARS = 8_000  # a key's own safety rule: about 2,000 tokens, sent before every prompt
+MAX_REPLY_TOKENS = 32_768  # the largest reply-length cap a key may carry
 
 State = Literal["active", "revoked", "expired"]
 
 
 class InvalidKeySettings(ValueError):
     pass
+
+
+class PolicyUnavailable(RuntimeError):
+    """A stored policy that can't be resolved, e.g. a rule set removed in a later release. The key's
+    requests must be refused (fail closed), never served without the guardrail."""
 
 
 def now_utc() -> datetime:
@@ -79,6 +89,27 @@ class ApiKey:
     created_at: datetime = field(default_factory=now_utc)
     last_used_at: datetime | None = None
     note: str = ""
+    # The guardrail policy. guard_rule_name and guard_rule_text are mutually exclusive.
+    guard_rule_name: str | None = None  # a shipped safety rule, stored by name so releases update it
+    guard_rule_text: str | None = field(default=None, repr=False)  # the key's own safety rule text; kept out of logs
+    guard_filter: str | None = None  # a shipped rule set that checks replies
+    max_reply_tokens: int | None = None  # caps the client's requested reply length
+
+    @property
+    def has_policy(self) -> bool:
+        return any(
+            v is not None
+            for v in (self.guard_rule_name, self.guard_rule_text, self.guard_filter, self.max_reply_tokens)
+        )
+
+    @property
+    def guard_rule(self) -> str | None:
+        """The safety rule as shown to admins: its name, or "custom (N characters)". Never the text."""
+        if self.guard_rule_name is not None:
+            return self.guard_rule_name
+        if self.guard_rule_text is not None:
+            return f"custom ({len(self.guard_rule_text):,} characters)"
+        return None
 
     def state(self, now: datetime | None = None) -> State:
         now = now or now_utc()
@@ -105,6 +136,9 @@ class ApiKey:
             "last_used_at": self.last_used_at,
             "note": self.note,
             "state": self.state(),
+            "guard_rule": self.guard_rule,
+            "guard_filter": self.guard_filter,
+            "max_reply_tokens": self.max_reply_tokens,
         }
 
 
@@ -155,6 +189,114 @@ def check_limit(value: int | None, what: str) -> int | None:
     if value is not None and value < 1:
         raise InvalidKeySettings(f"{what} must be at least 1 (or unset)")
     return value
+
+
+def check_rule_name(name: str) -> str:
+    """A shipped safety rule's name; the error names the ones Kindling ships."""
+    name = (name or "").strip()
+    if name not in guardrails.available_rules():
+        shipped = ", ".join(guardrails.available_rules()) or "none"
+        raise InvalidKeySettings(f"unknown safety rule {name!r}; Kindling ships: {shipped}")
+    return name
+
+
+def check_rule_text(text: str) -> str:
+    """A key's own safety rule: stripped (so it is byte-identical on every call), not empty, capped."""
+    text = (text or "").strip()
+    if not text:
+        raise InvalidKeySettings("the safety rule text is empty")
+    if len(text) > MAX_RULE_TEXT_CHARS:
+        raise InvalidKeySettings(
+            f"the safety rule text is {len(text):,} characters; the most is {MAX_RULE_TEXT_CHARS:,}"
+        )
+    if "\x00" in text:
+        raise InvalidKeySettings("the safety rule text contains a NUL character")
+    return text
+
+
+def check_filter(name: str) -> str:
+    """A shipped rule set's name. It is loaded now, so a broken one fails here and not on a request."""
+    name = (name or "").strip()
+    try:
+        guardrails.load(name)
+    except guardrails.UnknownRuleSet:
+        shipped = ", ".join(guardrails.available()) or "none"
+        raise InvalidKeySettings(f"unknown rule set {name!r}; Kindling ships: {shipped}") from None
+    return name
+
+
+def check_max_reply(value: int) -> int:
+    if not isinstance(value, int) or isinstance(value, bool) or not 1 <= value <= MAX_REPLY_TOKENS:
+        raise InvalidKeySettings(f"max_reply_tokens must be a whole number from 1 to {MAX_REPLY_TOKENS:,} (or unset)")
+    return value
+
+
+class _Keep:
+    def __repr__(self) -> str:
+        return "KEEP"
+
+
+KEEP: Any = _Keep()  # "leave this part of the policy as it is"
+
+
+def with_policy(
+    key: ApiKey,
+    *,
+    rule: str | None = KEEP,
+    rule_text: str | None = KEEP,
+    filter: str | None = KEEP,
+    max_reply_tokens: int | None = KEEP,
+) -> ApiKey:
+    """A copy of `key` with the given policy parts changed (None clears one, KEEP leaves it).
+
+    Setting a rule name clears custom rule text and vice versa, since a key has one safety rule.
+    Raises InvalidKeySettings, before anything is saved, for an unknown name or a bad value."""
+    if rule is not KEEP and rule_text is not KEEP and rule is not None and rule_text is not None:
+        raise InvalidKeySettings("give a shipped rule name or your own rule text, not both")
+    changes: dict[str, Any] = {}
+    if rule is not KEEP:
+        changes["guard_rule_name"] = None if rule is None else check_rule_name(rule)
+        if rule is not None:
+            changes["guard_rule_text"] = None
+    if rule_text is not KEEP:
+        changes["guard_rule_text"] = None if rule_text is None else check_rule_text(rule_text)
+        if rule_text is not None:
+            changes["guard_rule_name"] = None
+    if filter is not KEEP:
+        changes["guard_filter"] = None if filter is None else check_filter(filter)
+    if max_reply_tokens is not KEEP:
+        changes["max_reply_tokens"] = None if max_reply_tokens is None else check_max_reply(max_reply_tokens)
+    return dataclasses.replace(key, **changes)
+
+
+def clear_policy(key: ApiKey) -> ApiKey:
+    return dataclasses.replace(
+        key, guard_rule_name=None, guard_rule_text=None, guard_filter=None, max_reply_tokens=None
+    )
+
+
+def resolve_policy(key: ApiKey) -> Policy | None:
+    """The key's Policy for a request, or None when it has none (so endpoints behave exactly as before).
+
+    Raises PolicyUnavailable when a stored part can't be honoured: a shipped rule or rule set that no
+    longer exists, or a value that the checks above would refuse. The caller must refuse the request."""
+    if not key.has_policy:
+        return None
+    try:
+        if key.guard_rule_name is not None and key.guard_rule_text is not None:
+            raise InvalidKeySettings("both a rule name and rule text are stored")
+        rule_text: str | None = None
+        if key.guard_rule_name is not None:
+            rule_text = guardrails.load_rule(key.guard_rule_name)
+        elif key.guard_rule_text is not None:
+            rule_text = check_rule_text(key.guard_rule_text)
+        rule_set = guardrails.load(key.guard_filter) if key.guard_filter is not None else None
+        cap = check_max_reply(key.max_reply_tokens) if key.max_reply_tokens is not None else None
+    except Exception as error:  # an unknown or broken rule set, a bad stored value: fail closed
+        raise PolicyUnavailable(f"{type(error).__name__}: {error}") from error
+    if key.guard_rule_name is not None and not rule_text:
+        raise PolicyUnavailable(f"the shipped safety rule {key.guard_rule_name!r} is empty")
+    return Policy(rule_text=rule_text, filter=rule_set, max_reply_tokens=cap)
 
 
 _DURATION = re.compile(r"(\d+)\s*([mhdw])")
@@ -269,6 +411,10 @@ def _from_row(row: ApiKeyRow) -> ApiKey:
         created_at=row.created_at,
         last_used_at=row.last_used_at,
         note=row.note,
+        guard_rule_name=row.guard_rule_name,
+        guard_rule_text=row.guard_rule_text,
+        guard_filter=row.guard_filter,
+        max_reply_tokens=row.max_reply_tokens,
     )
 
 
@@ -282,6 +428,10 @@ def _mutable(key: ApiKey) -> dict[str, Any]:
         "expires_at": key.expires_at,
         "revoked_at": key.revoked_at,
         "note": key.note,
+        "guard_rule_name": key.guard_rule_name,
+        "guard_rule_text": key.guard_rule_text,
+        "guard_filter": key.guard_filter,
+        "max_reply_tokens": key.max_reply_tokens,
     }
 
 
@@ -393,7 +543,8 @@ async def revoke_key(keys: KeyStore, key: ApiKey) -> ApiKey:
 
 
 async def rotate_key(keys: KeyStore, key: ApiKey) -> tuple[ApiKey, ApiKey, str]:
-    """(the revoked old key, the new key, its secret): same owner, name, scopes, models, limits, expiry, note."""
+    """(the revoked old key, the new key, its secret): same owner, name, scopes, models, limits, expiry, note
+    and guardrail policy."""
     if key.revoked_at is not None:
         raise InvalidKeySettings("this key is revoked; create a new one instead")
     secret = new_secret()
@@ -411,12 +562,33 @@ async def rotate_key(keys: KeyStore, key: ApiKey) -> tuple[ApiKey, ApiKey, str]:
 
 
 async def find_one(keys: KeyStore, ref: str) -> ApiKey:
-    """A key by id or prefix, for the CLI. LookupError if there is none, or more than one."""
-    found = await keys.find(ref.strip())
-    if not found:
+    """A key for the CLI, by (in this order) its id, its prefix (kdl_...), `owner/name` or a bare `name`.
+
+    Id and prefix match any key, revoked ones included. A name matches active keys only, so a rotated
+    key's revoked predecessor never gets in the way. LookupError if nothing matches, or more than one
+    key does (the message lists them, so the admin can pick by owner/name or prefix)."""
+    ref = ref.strip()
+    if _as_uuid(ref) is not None or ref.startswith(KEY_PREFIX):  # names can't contain "_", so never kdl_
+        found = await keys.find(ref)
+        if not found:
+            raise LookupError(f"no key matches {ref!r}")
+        if len(found) > 1:
+            raise LookupError(f"{ref!r} matches {len(found)} keys; give more of the prefix, or the id")
+        return found[0]
+    owner, _, name = ref.rpartition("/")
+    if not name:
         raise LookupError(f"no key matches {ref!r}")
+    now = now_utc()
+    found = [
+        k
+        for k in await keys.list(owner=owner or None)
+        if k.name == name and (not owner or k.owner == owner) and k.state(now) == "active"
+    ]
+    if not found:
+        raise LookupError(f"no active key matches {ref!r} (give an id, a prefix kdl_..., owner/name or a name)")
     if len(found) > 1:
-        raise LookupError(f"{ref!r} matches {len(found)} keys; give more of the prefix, or the id")
+        candidates = ", ".join(f"{k.owner}/{k.name} ({k.prefix}...)" for k in found)
+        raise LookupError(f"{ref!r} matches {len(found)} active keys: {candidates}; give owner/name or the prefix")
     return found[0]
 
 

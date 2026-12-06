@@ -3,10 +3,11 @@
 POST  /api/admin/keys                  issue a key (the secret is in this response only)
 GET   /api/admin/keys                  ?owner=  ?include_revoked=true
 GET   /api/admin/keys/{id}             one key, with today's usage
-PATCH /api/admin/keys/{id}             name, note, scopes, models, limits, expiry
+PATCH /api/admin/keys/{id}             name, note, scopes, models, limits, expiry, guardrail policy
 POST  /api/admin/keys/{id}/revoke
 POST  /api/admin/keys/{id}/rotate      a new secret with the same settings; the old one stops working
 GET   /api/admin/usage                 ?owner= ?key_id= ?since= ?until= ?group_by=key|model|day
+                                       ?blocked=true: blocked replies per key and rule (no text)
 """
 
 from __future__ import annotations
@@ -21,6 +22,7 @@ from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query, status
 from pydantic import BaseModel, Field
 
 from ..keys import (
+    KEEP,
     ApiKey,
     InvalidKeySettings,
     KeyService,
@@ -35,6 +37,7 @@ from ..keys import (
     rotate_key,
     service_for,
     utc_day_start,
+    with_policy,
 )
 from .deps import Principal, Services, require_scope, services
 
@@ -68,6 +71,21 @@ class KeyChanges(BaseModel):
     rate_limit_per_minute: int | None = None
     daily_token_limit: int | None = None
     expires_at: datetime | None = None
+    # The guardrail policy; null clears a part. guard_rule (a shipped rule's name) and guard_rule_text
+    # (the key's own rule) are exclusive: setting one clears the other. Takes effect at once.
+    guard_rule: str | None = None
+    guard_rule_text: str | None = None
+    guard_filter: str | None = None
+    max_reply_tokens: int | None = Field(default=None, strict=True)  # strict: true or 400.5 is refused
+
+
+# PATCH field -> keyword of keys.with_policy
+POLICY_FIELDS = {
+    "guard_rule": "rule",
+    "guard_rule_text": "rule_text",
+    "guard_filter": "filter",
+    "max_reply_tokens": "max_reply_tokens",
+}
 
 
 def _svc(svc: Services) -> KeyService:
@@ -161,12 +179,14 @@ async def change(
             changes["daily_token_limit"] = check_limit(body.daily_token_limit, "daily_token_limit")
         if "expires_at" in sent:
             changes["expires_at"] = _aware(body.expires_at)
+        policy = {arg: getattr(body, field) if field in sent else KEEP for field, arg in POLICY_FIELDS.items()}
+        updated = with_policy(dataclasses.replace(key, **changes), **policy)
     except InvalidKeySettings as error:
         raise _invalid(error) from None
-    updated = dataclasses.replace(key, **changes)
     await service.keys.save(updated)
-    service.forget(key)
-    log.info("key %s changed (%s) by %s", key.id, ", ".join(sorted(changes)) or "nothing", _actor(principal))
+    service.forget(key)  # so a policy change, like any other, applies to the next request
+    changed = sorted({*changes, *(sent & POLICY_FIELDS.keys())})
+    log.info("key %s changed (%s) by %s", key.id, ", ".join(changed) or "nothing", _actor(principal))
     return updated.public()
 
 
@@ -202,17 +222,20 @@ async def usage(
     since: str | None = Query(None, description="a duration back from now (7d, 12h) or an ISO date; default 7d"),
     until: str | None = Query(None, description="an ISO date or datetime; default now"),
     group_by: Literal["key", "model", "day"] | None = None,
+    blocked: bool = Query(False, description="only replies a guardrail policy blocked, per key and rule"),
     svc: Services = Depends(services),
 ) -> dict[str, Any]:
+    if blocked and group_by is not None:
+        raise HTTPException(422, "blocked replies are grouped by key and rule; leave out group_by")
     try:
         start = parse_time(since or "7d", ago=True)
         end = parse_time(until, ago=True) if until else None
     except InvalidKeySettings as error:
         raise _invalid(error) from None
     rows = await _svc(svc).usage_log.summary(
-        owner=owner, key_id=str(key_id) if key_id else None, since=start, until=end, group_by=group_by
+        owner=owner, key_id=str(key_id) if key_id else None, since=start, until=end, group_by=group_by, blocked=blocked
     )
-    return {"since": start, "until": end, "group_by": group_by, "rows": rows}
+    return {"since": start, "until": end, "group_by": group_by, "blocked": blocked, "rows": rows}
 
 
 def install(app: FastAPI) -> None:

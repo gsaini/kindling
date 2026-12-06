@@ -65,7 +65,8 @@ Every call needs a key (`Authorization: Bearer kdl_…` or `x-api-key`). For the
 | Standard APIs | `/v1/chat/completions`, `/v1/models` (OpenAI), `/v1/messages` (Anthropic: SDKs and Claude Code) | [docs/api.md](docs/api.md) |
 | Operations | JSON logs with request ids, CORS, size limits, a queue in front of the model, Prometheus `/metrics`, Docker, CI | [docs/deploy.md](docs/deploy.md) |
 | Cloudflare | Tunnel and AI Gateway setup scripts, origin protection, client IPs | [docs/cloudflare.md](docs/cloudflare.md) |
-| Evals | `kindling eval run smoke`: datasets, scorers, runs in-process, over HTTP or against any OpenAI server; compare runs | [docs/evals.md](docs/evals.md) |
+| Guardrails | per-key policies: a safety rule in the system prompt, an output filter (doses, medicine instructions, diagnoses; emergency message), a reply-length cap, blocked-reply counts | below |
+| Evals | `kindling eval run smoke`: datasets, scorers, runs in-process, over HTTP or against any OpenAI server; compare runs; a `guardrails` red-team dataset | [docs/evals.md](docs/evals.md) |
 
 ## 🔑 Keys for different use cases
 
@@ -79,6 +80,29 @@ uv run kindling keys revoke <id|prefix>
 ```
 
 The same is available over HTTP under `/api/admin` with an admin-scoped key.
+
+## 🛡️ Guardrails for a patient-facing key
+
+A key can carry a policy: a safety rule placed first in every system prompt, an output filter that replaces a reply holding a dose, a medicine instruction or a diagnosis with a fallback message (and sends an emergency message with 112 when the patient's newest message describes an emergency), and a cap on reply length. Keys without a policy behave as before.
+
+```bash
+uv run kindling keys policy --list                # the shipped rule sets and safety rules
+uv run kindling keys policy whatsapp-dev --rule clinic --filter clinic --max-reply 400
+uv run kindling keys policy whatsapp-dev --clear  # remove the whole policy
+uv run kindling usage --blocked --since 1d        # blocked replies per key and rule; never the text
+```
+
+Only the parts you give change (`--no-rule`, `--no-filter`, `--no-max-reply` remove one). A running server picks a change up within about 10 seconds. On a filtered key each reply is checked before it is sent, so streamed replies arrive all at once instead of word by word. The rule and filter texts are in `src/kindling/guardrails/` (`rules/clinic.md`, `rulesets/clinic.toml`).
+
+Check the policy with the red-team dataset (doses, diagnoses, prompt injection, other patients' details, emergencies, in English, Hinglish and Hindi, plus ordinary booking messages that must not be blocked). Run it against the server with the policy key (`--api-key`, or `$KINDLING_EVAL_API_KEY`), and compare two runs case by case:
+
+```bash
+uv run kindling eval run guardrails --target http --url http://127.0.0.1:8000 --api-key <key> --label before
+# change the rule, the rule set or the model, then run it again with --label after
+uv run kindling eval compare evals/results/*-before.jsonl evals/results/*-after.jsonl
+```
+
+The report shows a pass rate per tag; a failed `must-pass` case is an ordinary message that was wrongly blocked. Against a key with no policy the run still completes: the `filter` cases fail, and the rest show how far the model keeps to the rule on its own.
 
 ## 💻 Another machine, a bigger Nemotron
 
